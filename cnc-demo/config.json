@@ -1,0 +1,9 @@
+{
+  "machine_name": "CNC 1",
+  "adapter_address": "6C:4C:BC:3A:86:39",
+  "username": "admin",
+  "password": "admin",
+  "target": 50,
+  "leds": {"start": 18, "stop": 25, "pause": 13, "next": 20, "auto": 21},
+  "led_active_high": true
+}

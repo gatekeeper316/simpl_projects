@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=CNC demo
+Comment=Machine status screen
+Exec=/usr/bin/python3 /home/teachpendant_pi/cnc-demo/gui.py --fullscreen
+Icon=utilities-system-monitor
+Terminal=false

@@ -1,0 +1,20 @@
+[Unit]
+Description=CNC demo Bluetooth service (simulated machine)
+Requires=bluetooth.service
+After=bluetooth.service
+
+[Service]
+User=teachpendant_pi
+SupplementaryGroups=bluetooth
+WorkingDirectory=/home/teachpendant_pi/cnc-demo
+# Root ("+"): LE only, otherwise phones also connect as an audio device and hide a lost app link.
+ExecStartPre=+/usr/local/sbin/cnc-demo-le-only /home/teachpendant_pi/cnc-demo/config.json
+ExecStart=/usr/bin/python3 /home/teachpendant_pi/cnc-demo/ble_server.py
+RuntimeDirectory=cnc-demo
+# lgpio writes a small notification file here
+Environment=LG_WD=/run/cnc-demo
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
