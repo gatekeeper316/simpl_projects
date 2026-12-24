@@ -4,6 +4,43 @@
   "username": "admin",
   "password": "admin",
   "target": 50,
-  "leds": {"start": 18, "stop": 25, "pause": 13, "next": 20, "auto": 21},
+  "source": "gpio",
+  "_inputs": "IO board DI1-DI10 by role. Confirm each one with the live input test before trusting the counts.",
+  "inputs": {
+    "pump": 21,
+    "clamp": 20,
+    "start": 16,
+    "stop": 12,
+    "home": 7,
+    "hole_a": 8,
+    "hole_b": 25,
+    "stamp": 24,
+    "cut": 23
+  },
+  "input_active_low": true,
+  "debounce_ms": 20,
+  "_outputs": "GPIO of each relay (null = not set up). CM4 box: start = DO4 = GPIO 6, stop = DO5 = GPIO 5. quiet_if_unset: the app shows no message for a relay that is not set up (demo).",
+  "outputs": {
+    "start": 6,
+    "stop": 5,
+    "pulse_ms": 500,
+    "active_high": true,
+    "quiet_if_unset": false
+  },
+  "_relay_panel": "Web page to switch relays by hand: http://<box>:8080, same login as the app. DO1-DO3 are lamps, driven by the box, so they are not listed.",
+  "relay_panel": {"port": 8080, "relays": [["DO4 · Start", 6], ["DO5 · Stop", 5]]},
+  "rules": {
+    "pause_s": 30,
+    "load_s": 60,
+    "pump_nag_s": 30,
+    "no_home_s": 10,
+    "shift_ends": [
+      "07:00",
+      "14:30",
+      "22:00"
+    ]
+  },
+  "_leds": "24 V lamps on the IO board relays: cycle = DO1 = GPIO 19 (blinks during a part), bluetooth = DO2 = GPIO 26 (phone connected), wifi = DO3 = GPIO 13 (box on Wi-Fi).",
+  "leds": {"cycle": 19, "bluetooth": 26, "wifi": 13},
   "led_active_high": true
 }

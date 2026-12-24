@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Bluetooth LE service for the CNC demo. Runs the simulated machine and talks to the phone.
+"""Bluetooth LE service for the CNC box. Tracks the machine and talks to the operator's phone.
 
+The machine's signals come from the IO board (or the simulator, config "source": "sim");
+tracker.py turns them into cycles, counts and reason requests, store.py keeps them.
 The phone must pair (the link is encrypted) and then log in before any command works.
-Only one phone can be logged in at a time. The Pi's GUI reads STATUS_FILE.
+Only one phone can be connected at a time. Losing the phone does not log the operator out:
+the shift goes on and the same operator can reconnect. STATUS_FILE mirrors the live status.
 """
 from __future__ import annotations
 
@@ -10,6 +13,7 @@ import hmac
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -21,14 +25,20 @@ import dbus.service
 from gi.repository import GLib
 
 from identity import box_id, qr_payload
+from inputs import GpioInputs, SimInputs
 from leds import Leds
-from machine import Machine
+from outputs import Outputs
+from store import Store
+from tracker import Tracker
+import wifi
 
 HERE = Path(__file__).resolve().parent
 STATUS_FILE = Path(os.environ.get("RUNTIME_DIRECTORY", "/tmp")) / "status.json"
+STATE_DIR = Path(os.environ.get("STATE_DIRECTORY", HERE / "state"))
+START_GAP_S = 3.0  # ignore a second Start press within this time
 
 SERVICE_UUID = "6d6d736b-0001-4c8e-9f3d-1a2b3c4d5e6f"
-COMMAND_UUID = "6d6d736b-0002-4c8e-9f3d-1a2b3c4d5e6f"  # phone writes {"id":7,"cmd":"start"}
+COMMAND_UUID = "6d6d736b-0002-4c8e-9f3d-1a2b3c4d5e6f"  # phone writes {"id":7,"cmd":"start"} (or "stop")
 REPLY_UUID = "6d6d736b-0003-4c8e-9f3d-1a2b3c4d5e6f"    # Pi answers {"id":7,"ok":true,"msg":"..."}
 STATUS_UUID = "6d6d736b-0004-4c8e-9f3d-1a2b3c4d5e6f"   # read: who am I; notify: live status
 
@@ -45,6 +55,30 @@ TICK_MS = 200
 
 def log(*args):
     print(*args, flush=True)
+
+
+def sd_notify(message: str) -> None:
+    """Tell systemd we are alive (Type=notify, WatchdogSec in cnc-demo.service)."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(address)
+        sock.sendall(message.encode())
+
+
+def boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def clock_set() -> bool:
+    """True once systemd-timesyncd has set the clock from the network since this boot."""
+    return Path("/run/systemd/timesync/synchronized").exists()
 
 
 def to_bytes(obj) -> dbus.Array:
@@ -191,14 +225,25 @@ class Agent(dbus.service.Object):
 class Server:
     def __init__(self, bus, config):
         self.bus, self.config = bus, config
-        self.machine = Machine(int(config["target"]))
         self.box_id, self.qr = box_id(), qr_payload(config)
         self.leds = Leds(config, log)
-        self.owner = ""       # D-Bus path of the logged-in phone
-        self.operator = ""
+        self.owner = ""       # D-Bus path of the connected, logged-in phone
         self.last_id = 0
-        self.last_tick = time.monotonic()
+        self.started_at = -START_GAP_S
         self.sent_at, self.sent = 0.0, None
+        self.alive_at = 0.0
+        self.wifi = wifi.signal()  # dBm of the box's Wi-Fi, None when it is not on Wi-Fi
+
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.store = Store(STATE_DIR / "cnc.db")
+        self.outputs = Outputs(config, log)
+        self.tracker = None
+        source = config.get("source", "gpio")
+        self.inputs = (SimInputs if source == "sim" else GpioInputs)(config, self.on_edge, log)
+        now = time.monotonic()
+        self.tracker = Tracker(config, self.store, self.inputs.roles(), self.inputs.levels(), now,
+                               boot_id=boot_id(), clock_ok=clock_set)
+        self.last_tick = now
 
         self.adapter_path = self._find_adapter(config["adapter_address"])
         obj = bus.get_object(BLUEZ, self.adapter_path)
@@ -241,6 +286,12 @@ class Server:
         log("Fatal:", error)
         os._exit(1)  # systemd restarts the service with a clean registration
 
+    # ── machine side ─────────────────────────────────────────────────────────
+    def on_edge(self, role, active, t):
+        if self.tracker:
+            self.tracker.edge(role, active, t)
+            self.push()
+
     # ── phone side ───────────────────────────────────────────────────────────
     def on_identify(self, options):
         owner_elsewhere = bool(self.owner) and self.owner != str(options.get("device", ""))
@@ -252,46 +303,98 @@ class Server:
             msg_id, cmd = int(msg["id"]), msg["cmd"]
         except (ValueError, KeyError, TypeError):
             raise Failed("bad command")
-        ok, text = self.handle(msg_id, cmd, msg, device)
+        ok, text, *data = self.handle(msg_id, cmd, msg, device)
         if ok:
             self.leds.pressed(cmd)
-        self.leds.update(self.machine.state, self.machine.auto)
-        GLib.idle_add(self.reply.notify, {"id": msg_id, "ok": ok, "msg": text})
+        self.update_leds(time.monotonic())
+        reply = {"id": msg_id, "ok": ok, "msg": text} | ({"data": data[0]} if data else {})
+        GLib.idle_add(self.reply.notify, reply)
         self.push(force=True)
 
     def handle(self, msg_id, cmd, msg, device):
+        now, tracker = time.monotonic(), self.tracker
         if self.owner and device != self.owner:
-            return False, f"Machine is in use by {self.operator}"
+            return False, f"Machine is in use by {tracker.operator}"
         if cmd == "login":
             user, password = str(msg.get("user", "")), str(msg.get("pass", ""))
             good = hmac.compare_digest(user.encode(), self.config["username"].encode())
             good &= hmac.compare_digest(password.encode(), self.config["password"].encode())
             if not good:
-                self.machine.log("Login refused")
+                tracker.log("Login refused")
                 return False, "Wrong username or password"
-            self.owner, self.operator, self.last_id = device, user, msg_id
-            self.machine.log(f"{user} logged in")
-            return True, "Logged in"
+            self.owner, self.last_id = device, msg_id
+            return True, tracker.login(user, now)
         if not self.owner:
             return False, "Log in first"
         if msg_id <= self.last_id:
             return False, "Duplicate command ignored"
         self.last_id = msg_id
         if cmd == "logout":
-            self.end_session("logged out")
+            tracker.logout("logged out", now)
+            self.owner = ""
             return True, "Logged out"
-        return self.machine.command(cmd, msg.get("value"))
+        if cmd == "start":
+            return self.start(now)
+        if cmd == "stop":
+            return self.stop()
+        if cmd == "reasons":
+            return True, "", tracker.reasons(msg.get("value"))
+        if cmd == "reason":
+            return tracker.answer(msg.get("kind"), msg.get("value"), now)
+        if cmd == "target":
+            return tracker.set_target(msg.get("value"))
+        if cmd == "reset":
+            return tracker.reset()
+        if cmd == "sim":
+            if not self.inputs.sim:
+                return False, "Only in simulator mode"
+            return self.inputs.toggle(msg.get("value"), now)
+        return False, "Unknown command"
 
-    def end_session(self, why):
-        self.machine.log(f"{self.operator} {why}")
-        self.machine.link_lost()
-        self.owner = self.operator = ""
+    def start(self, now):
+        ok, why = self.tracker.can_start()
+        if not ok:
+            return False, why
+        if now - self.started_at < START_GAP_S:
+            return False, "Start was just sent"
+        if self.inputs.sim:
+            self.inputs.start(now)
+        elif self.outputs.ready("start"):
+            self.outputs.pulse("start")
+        elif self.outputs.quiet_if_unset:
+            self.started_at = now
+            self.tracker.log(f"{self.tracker.operator} pressed Start (no start relay set up)")
+            return True, ""  # an empty message: the app shows nothing
+        else:
+            return False, "Start relay is not set up on this box"
+        self.started_at = now
+        self.tracker.log(f"{self.tracker.operator} pressed Start")
+        return True, "Start signal sent"
+
+    def stop(self):
+        """Always allowed while logged in: a stop is never refused for the machine's state."""
+        if self.inputs.sim:
+            self.inputs.stop()
+        elif self.outputs.ready("stop"):
+            self.outputs.pulse("stop")
+        elif self.outputs.quiet_if_unset:
+            self.tracker.log(f"{self.tracker.operator} pressed Stop (no stop relay set up)")
+            return True, ""
+        else:
+            return False, "Stop relay is not set up on this box. Use the machine's stop button"
+        self.tracker.log(f"{self.tracker.operator} pressed Stop")
+        return True, "Stop signal sent"
+
+    def end_link(self, why):
+        """The phone is gone. The operator stays logged in; the shift goes on."""
+        self.tracker.log(f"{self.tracker.operator or 'Phone'} {why}")
+        self.owner = ""
 
     def on_unsubscribed(self):
         """The app's link is gone, even if the phone itself still looks connected."""
         if self.owner:
             log("Status subscription ended")
-            self.end_session("lost connection")
+            self.end_link("lost connection")
 
     def on_device_changed(self, _iface, changed, _invalidated, path=None):
         if "Connected" in changed and str(path).startswith(self.adapter_path + "/"):
@@ -301,37 +404,70 @@ class Server:
                 self.agents.RequestDefaultAgent(self.agent.path, reply_handler=lambda: None,
                                                 error_handler=lambda e: log("Agent:", e))
             elif path == self.owner:
-                self.end_session("lost connection")
+                self.end_link("lost connection")
 
     # ── timer ────────────────────────────────────────────────────────────────
     def tick(self):
         now = time.monotonic()
-        self.machine.tick(min(now - self.last_tick, 2.0))
+        self.inputs.tick(now)
+        self.tracker.tick(now)
         self.last_tick = now
-        self.leds.update(self.machine.state, self.machine.auto)
+        if self.inputs.sim and self.inputs.running and self.tracker.pieces >= self.tracker.target:
+            self.inputs.stop()
+        if now - self.alive_at >= 1.0:
+            self.alive_at = now
+            self.resync(now)
+            self.wifi = wifi.signal()
+            sd_notify("WATCHDOG=1")
+        self.update_leds(now)
+        if self.owner and not self.tracker.operator:  # logged out at shift end
+            self.push(force=True)
+            self.owner = ""
         self.push()
-        self.write_status_file()
+        self.write_status_file(now)
         return True
 
+    def update_leds(self, now):
+        self.leds.update(self.tracker.state(now), self.tracker.auto_on,
+                         bluetooth=bool(self.owner), wifi=self.wifi is not None)
+
+    def resync(self, now):
+        """Catch an edge the GPIO callbacks missed: compare with the pins once a second."""
+        for role, active in self.inputs.levels().items():
+            if self.tracker.level.get(role) != active:
+                log(f"Input {role} resynced to {'on' if active else 'off'}")
+                self.tracker.edge(role, active, now)
+
     def push(self, force=False):
-        """Notify the phone once a second, or at once when the state changes."""
+        """Notify the phone once a second, or at once when something the operator sees changes."""
         if not self.owner:
             return
-        status = self.machine.status()
-        key = (status["st"], status["ph"], status["pc"], status["tg"], status["au"], status["hd"])
         now = time.monotonic()
+        status = self.tracker.status(now) | {"wf": self.wifi}
+        if self.inputs.sim:
+            status["sim"] = {"h": self.inputs.held}  # the app shows its test switches
+        rq = status["rq"] or {}
+        key = (status["st"], status["on"], status["cl"], status["pc"], status["tg"], status["op"],
+               rq.get("k"), rq.get("n"), status["sh"], str(status.get("sim")))
         if force or key != self.sent or now - self.sent_at >= 1.0:
             self.sent, self.sent_at = key, now
             self.status.notify(status)
 
-    def write_status_file(self):
-        data = self.machine.status() | {
-            "name": self.config["machine_name"], "operator": self.operator, "qr": self.qr,
-            "events": list(self.machine.events), "time": time.time(),
+    def write_status_file(self, now):
+        data = self.tracker.status(now) | {
+            "wf": self.wifi, "name": self.config["machine_name"], "qr": self.qr, "inputs": self.tracker.level,
+            "events": list(self.tracker.events), "time": time.time(),
         }
         tmp = STATUS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(STATUS_FILE)
+
+    def close(self):
+        self.outputs.close()
+        self.inputs.close()
+        self.leds.close()
+        self.store.put("heartbeat", time.time())
+        self.store.close()
 
 
 def main():
@@ -341,8 +477,9 @@ def main():
     server = Server(dbus.SystemBus(), config)
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+    sd_notify("READY=1")
     loop.run()
-    server.leds.close()
+    server.close()
 
 
 if __name__ == "__main__":

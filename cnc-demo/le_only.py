@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Turns classic Bluetooth off on the demo adapter, so phones connect by LE only.
+"""Gets the demo adapter ready: clears a software block (rfkill), then turns classic Bluetooth off
+so phones connect by LE only.
 
 Runs as root before the service starts. Uses the kernel's Bluetooth management socket,
 because btmgmt hangs when it has no terminal.
@@ -7,6 +8,7 @@ Usage: le_only.py /path/to/config.json
 """
 import ctypes
 import json
+from pathlib import Path
 import socket
 import struct
 import sys
@@ -14,7 +16,7 @@ import time
 
 READ_INDEX_LIST, READ_INFO, SET_POWERED, SET_BREDR = 0x0003, 0x0004, 0x0005, 0x002A
 NO_INDEX, CONTROL_CHANNEL = 0xFFFF, 3
-BREDR = 1 << 7
+POWERED, BREDR = 1 << 0, 1 << 7
 
 
 class Management:
@@ -46,6 +48,14 @@ def find(mgmt, wanted):
     return None
 
 
+def unblock(index):
+    """A fresh Raspberry Pi OS often starts with Bluetooth soft-blocked; a blocked adapter cannot power on."""
+    for switch in Path("/sys/class/rfkill").glob("rfkill*"):
+        if (switch / "name").read_text().strip() == f"hci{index}" and (switch / "soft").read_text().strip() == "1":
+            (switch / "soft").write_text("0")
+            print(f"hci{index} was blocked, now unblocked")
+
+
 def main():
     with open(sys.argv[1]) as f:
         wanted = json.load(f)["adapter_address"].upper()
@@ -58,6 +68,7 @@ def main():
     else:
         sys.exit(f"Bluetooth adapter {wanted} not found")
     index, settings = adapter
+    unblock(index)
     for attempt in range(20):
         if not settings & BREDR:
             break
@@ -70,7 +81,17 @@ def main():
         _, settings = find(mgmt, wanted) or sys.exit(f"Bluetooth adapter {wanted} disappeared")
     else:
         sys.exit(f"Could not make hci{index} LE only")
-    mgmt.call(SET_POWERED, index, b"\x01")
+    for attempt in range(20):  # bluetoothd may be switching it on at the same moment ("busy")
+        if settings & POWERED:
+            break
+        try:
+            mgmt.call(SET_POWERED, index, b"\x01")
+        except RuntimeError as error:
+            print(f"power on, try {attempt + 1}: {error}")
+            time.sleep(0.5)
+        _, settings = find(mgmt, wanted) or sys.exit(f"Bluetooth adapter {wanted} disappeared")
+    else:
+        sys.exit(f"Could not switch hci{index} on")
     print(f"hci{index} is LE only")
 
 

@@ -1,18 +1,23 @@
 [Unit]
-Description=CNC demo Bluetooth service (simulated machine)
+Description=CNC box: machine tracking and Bluetooth link to the operator's phone
 Requires=bluetooth.service
 After=bluetooth.service
 
 [Service]
-User=teachpendant_pi
-SupplementaryGroups=bluetooth
-WorkingDirectory=/home/teachpendant_pi/cnc-demo
+Type=notify
+User=__USER__
+SupplementaryGroups=bluetooth gpio
+WorkingDirectory=__DIR__
 # Root ("+"): LE only, otherwise phones also connect as an audio device and hide a lost app link.
-ExecStartPre=+/usr/local/sbin/cnc-demo-le-only /home/teachpendant_pi/cnc-demo/config.json
-ExecStart=/usr/bin/python3 /home/teachpendant_pi/cnc-demo/ble_server.py
+ExecStartPre=+/usr/local/sbin/cnc-demo-le-only __DIR__/config.json
+ExecStart=/usr/bin/python3 __DIR__/ble_server.py
 RuntimeDirectory=cnc-demo
+# Counts, cycles, reasons and sessions: /var/lib/cnc-demo/cnc.db
+StateDirectory=cnc-demo
 # lgpio writes a small notification file here
 Environment=LG_WD=/run/cnc-demo
+# The service pings systemd every second; if it hangs for 10 s it is restarted.
+WatchdogSec=10
 Restart=always
 RestartSec=3
 
