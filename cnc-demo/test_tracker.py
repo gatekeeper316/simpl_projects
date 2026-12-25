@@ -152,6 +152,29 @@ class ReasonTest(unittest.TestCase):
         self.assertEqual(r.tr.request(r.t)["k"], "pump")  # still owed, until answered
         self.assertTrue(r.tr.answer("pump", 2, r.t)[0])
 
+    def test_latched_stop_from_the_app_asks_no_pump_reason(self):
+        r = Rig(levels=dict(AT_REST, pump=False))
+        r.tr.pump_quiet = True                 # latched relays: off until the app's Start
+        r.tr.login("ravi", r.t)
+        r.run(200)
+        self.assertEqual((r.tr.state(r.t), r.tr.request(r.t)), (OFF, None))
+        self.assertTrue(r.tr.can_start(need_pump=False)[0])
+        self.assertIn("pump", r.tr.can_start()[1])
+        r.edge("pump", True, 0.1)              # Start pressed: DO4 on, the pump input follows
+        self.assertFalse(r.tr.pump_quiet)
+        r.tr.pump_quiet = True                 # Stop pressed
+        r.edge("pump", False, 5)
+        r.run(200)
+        self.assertEqual(r.tr.request(r.t), None)
+
+    def test_pump_dropping_out_while_latched_on_still_asks(self):
+        r = Rig(levels=dict(AT_REST, pump=False))
+        r.tr.pump_quiet = True
+        r.tr.login("ravi", r.t)
+        r.edge("pump", True, 1)                # on, from Start or by hand: the quiet flag is cleared
+        r.edge("pump", False, 5)               # not from the app's Stop
+        self.assertEqual(r.tr.request(r.t)["k"], "pump")
+
     def test_sheet11_manual_mode_is_paused_and_not_tracked(self):
         r = self.logged_in()
         r.edge("clamp", True)

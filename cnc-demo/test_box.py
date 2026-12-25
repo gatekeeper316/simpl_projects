@@ -72,6 +72,23 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(said, ["Start relay not set up (outputs.start in config.json)",
                                 "Stop relay not set up (outputs.stop in config.json)"])
 
+    def test_latched_start_and_stop_hold_one_relay_each(self):
+        out = relays(latch=True)
+        out.press("start")
+        self.assertEqual((out.is_on("start"), out.is_on("stop")), (True, False))
+        out.press("stop")
+        self.assertEqual((out.is_on("start"), out.is_on("stop")), (False, True))
+        out.press("start")
+        self.assertEqual((out.is_on("start"), out.is_on("stop")), (True, False))
+        self.assertEqual(out.relays["start"].pulses, 0)
+
+    def test_without_latch_a_press_is_a_pulse(self):
+        out = relays(latch=False)
+        out.press("start")
+        out.press("stop")
+        self.assertEqual((out.relays["start"].pulses, out.relays["stop"].pulses), (1, 1))
+        self.assertFalse(out.is_on("start"))
+
     def test_old_config_without_a_stop_entry_still_loads(self):
         self.assertFalse(Outputs({"outputs": {"do1": None}}, log=lambda *a: None).ready("stop"))
 
@@ -82,7 +99,10 @@ class FakeTracker:
     def __init__(self):
         self.said = []
 
-    def can_start(self):
+    pump_quiet = False
+
+    def can_start(self, need_pump=True):
+        self.need_pump = need_pump
         return True, ""
 
     def log(self, text):
@@ -93,6 +113,27 @@ class FakeServer:
     def __init__(self, outputs):
         self.outputs, self.tracker, self.started_at = outputs, FakeTracker(), -10.0
         self.inputs = type("Inputs", (), {"sim": False})()
+        self.latched = outputs.latch and outputs.ready("start")
+
+
+class FakeRelay:
+    def __init__(self):
+        self.value, self.pulses = False, 0
+
+    def on(self):
+        self.value = True
+
+    def off(self):
+        self.value = False
+
+    def blink(self, **kw):
+        self.pulses += 1
+
+
+def relays(latch):
+    out = Outputs({"outputs": {"latch": latch}}, log=lambda *a: None)
+    out.relays = {"start": FakeRelay(), "stop": FakeRelay()}
+    return out
 
 
 @unittest.skipIf(Server is None, "needs dbus and gi (runs on the box)")
@@ -108,6 +149,17 @@ class ButtonTest(unittest.TestCase):
         self.assertEqual(Server.start(box, 0.0), (True, ""))
         self.assertEqual(box.tracker.said, ["admin pressed Stop (no stop relay set up)",
                                             "admin pressed Start (no start relay set up)"])
+
+    def test_latched_start_skips_the_pump_check_and_stop_silences_the_pump_reason(self):
+        box = FakeServer(relays(latch=True))
+        self.assertEqual(Server.start(box, 0.0), (True, "Machine started"))
+        self.assertFalse(box.tracker.need_pump)
+        self.assertEqual(Server.start(box, 10.0), (False, "The machine is already started"))
+        self.assertEqual(Server.stop(box), (True, "Machine stopped"))
+        self.assertTrue(box.tracker.pump_quiet)
+        self.assertEqual((box.outputs.is_on("start"), box.outputs.is_on("stop")), (False, True))
+        self.assertEqual(Server.start(box, 20.0), (True, "Machine started"))
+        self.assertEqual((box.outputs.is_on("start"), box.outputs.is_on("stop")), (True, False))
 
 
 WIRELESS = """Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE

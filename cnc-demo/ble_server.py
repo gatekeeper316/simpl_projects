@@ -243,6 +243,9 @@ class Server:
         now = time.monotonic()
         self.tracker = Tracker(config, self.store, self.inputs.roles(), self.inputs.levels(), now,
                                boot_id=boot_id(), clock_ok=clock_set)
+        # outputs.latch: Start holds DO4 on, and DO4 is wired to the pump input, so the machine is off until Start
+        self.latched = self.outputs.latch and self.outputs.ready("start") and not self.inputs.sim
+        self.tracker.pump_quiet = self.latched
         self.last_tick = now
 
         self.adapter_path = self._find_adapter(config["adapter_address"])
@@ -352,7 +355,9 @@ class Server:
         return False, "Unknown command"
 
     def start(self, now):
-        ok, why = self.tracker.can_start()
+        if self.latched and self.outputs.is_on("start"):
+            return False, "The machine is already started"
+        ok, why = self.tracker.can_start(need_pump=not self.latched)
         if not ok:
             return False, why
         if now - self.started_at < START_GAP_S:
@@ -360,7 +365,7 @@ class Server:
         if self.inputs.sim:
             self.inputs.start(now)
         elif self.outputs.ready("start"):
-            self.outputs.pulse("start")
+            self.outputs.press("start")  # the pump input coming on clears tracker.pump_quiet
         elif self.outputs.quiet_if_unset:
             self.started_at = now
             self.tracker.log(f"{self.tracker.operator} pressed Start (no start relay set up)")
@@ -369,21 +374,26 @@ class Server:
             return False, "Start relay is not set up on this box"
         self.started_at = now
         self.tracker.log(f"{self.tracker.operator} pressed Start")
-        return True, "Start signal sent"
+        return True, "Machine started" if self.latched else "Start signal sent"
 
     def stop(self):
         """Always allowed while logged in: a stop is never refused for the machine's state."""
         if self.inputs.sim:
             self.inputs.stop()
-        elif self.outputs.ready("stop"):
-            self.outputs.pulse("stop")
+        elif self.outputs.ready("stop") or self.latched:
+            if self.latched:
+                self.tracker.pump_quiet = True  # the pump input going off now is this Stop: no reason popup
+            if self.outputs.ready("stop"):
+                self.outputs.press("stop")
+            else:
+                self.outputs.relays["start"].off()
         elif self.outputs.quiet_if_unset:
             self.tracker.log(f"{self.tracker.operator} pressed Stop (no stop relay set up)")
             return True, ""
         else:
             return False, "Stop relay is not set up on this box. Use the machine's stop button"
         self.tracker.log(f"{self.tracker.operator} pressed Stop")
-        return True, "Stop signal sent"
+        return True, "Machine stopped" if self.latched else "Stop signal sent"
 
     def end_link(self, why):
         """The phone is gone. The operator stays logged in; the shift goes on."""
@@ -444,11 +454,13 @@ class Server:
             return
         now = time.monotonic()
         status = self.tracker.status(now) | {"wf": self.wifi}
+        if self.latched:
+            status["lt"] = 1 if self.outputs.is_on("start") else 2 if self.outputs.is_on("stop") else 0
         if self.inputs.sim:
             status["sim"] = {"h": self.inputs.held}  # the app shows its test switches
         rq = status["rq"] or {}
         key = (status["st"], status["on"], status["cl"], status["pc"], status["tg"], status["op"],
-               rq.get("k"), rq.get("n"), status["sh"], str(status.get("sim")))
+               rq.get("k"), rq.get("n"), status["sh"], str(status.get("sim")), status.get("lt"))
         if force or key != self.sent or now - self.sent_at >= 1.0:
             self.sent, self.sent_at = key, now
             self.status.notify(status)

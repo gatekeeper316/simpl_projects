@@ -75,6 +75,7 @@ class Tracker:
         self.wait_t = t          # start of the current wait between cycles, for "held up" (sheet 6)
         self.activity_t = t      # last input edge, for the pause rule (sheet 4)
         self.pump_off_t = t
+        self.pump_quiet = False  # the pump is off because the app's Stop let it go (latched relays): no reason asked
         self.requests: dict[str, dict] = {}
         self.answered: dict[str, object] = {}
         self.last_t, self.saved_t, self.last_wall = t, t, wall()
@@ -177,6 +178,7 @@ class Tracker:
     def _pump(self, on: bool, t: float) -> None:
         if on:
             self.log("Pump on")
+            self.pump_quiet = False  # on again: a later stop that the app did not send gets its reason popup
             pump = self.requests.get("pump")
             if pump:
                 pump["end"] = t
@@ -186,7 +188,7 @@ class Tracker:
             self.log("Pump off")
             self.pump_off_t = t
             self._interrupt("pump off")
-            if self.operator:
+            if self.operator and not self.pump_quiet:
                 self._ask("pump", t, t, t)  # sheet 9: right away
 
     def _mode(self, auto: bool, t: float) -> None:
@@ -336,7 +338,7 @@ class Tracker:
                 self._ask("pause", self.activity_t, self.activity_t, t)
             if self.tracking and not self.cycle and t - self.wait_t > self.rules["load_s"]:
                 self._ask("load", self.wait_t, self.wait_t, t)
-            if not self.pump_on:
+            if not self.pump_on and not self.pump_quiet:
                 self._ask("pump", self.pump_off_t, self.pump_off_t, t)
                 pump = self.requests.get("pump")
                 if pump and t - pump["nag_t"] >= self.rules["pump_nag_s"]:
@@ -376,8 +378,9 @@ class Tracker:
         self.log("Device was off for " + (f"{seconds // 60} min {seconds % 60} s" if seconds >= 0 else "an unknown time"))
 
     # ── commands from the phone ──────────────────────────────────────────────
-    def can_start(self) -> tuple[bool, str]:
-        if not self.pump_on:
+    def can_start(self, need_pump: bool = True) -> tuple[bool, str]:
+        """need_pump=False when the latched Start relay is what turns the machine (pump input) on."""
+        if need_pump and not self.pump_on:
             return False, "The pump is off"
         if not self.auto_on:
             return False, "The machine is in manual mode"
