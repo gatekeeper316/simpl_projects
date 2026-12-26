@@ -1,0 +1,11 @@
+// CNC box: the cnc-demo service (user __USER__) may change the box's Wi-Fi when the operator sets it from the app.
+polkit.addRule(function(action, subject) {
+    var allowed = [
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.wifi.scan"
+    ];
+    if (subject.user == "__USER__" && allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});

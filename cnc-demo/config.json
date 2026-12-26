@@ -31,9 +31,9 @@
   "_relay_panel": "Web page to switch relays by hand: http://<box>:8080, same login as the app. DO1-DO3 are lamps, driven by the box, so they are not listed.",
   "relay_panel": {"port": 8080, "relays": [["DO4 · Start", 6], ["DO5 · Stop", 5]]},
   "rules": {
-    "pause_s": 30,
-    "load_s": 60,
-    "pump_nag_s": 30,
+    "pause_s": 600,
+    "load_s": 600,
+    "pump_nag_s": 300,
     "no_home_s": 10,
     "shift_ends": [
       "07:00",
@@ -41,6 +41,8 @@
       "22:00"
     ]
   },
+  "_wifi_adapter": "The Wi-Fi adapter that takes a network set from the app (Box Wi-Fi). Leave out for the one in use.",
+  "wifi_adapter": "wlan1",
   "_leds": "24 V lamps on the IO board relays: cycle = DO1 = GPIO 19 (blinks during a part), bluetooth = DO2 = GPIO 26 (phone connected), wifi = DO3 = GPIO 13 (box on Wi-Fi).",
   "leds": {"cycle": 19, "bluetooth": 26, "wifi": 13},
   "led_active_high": true

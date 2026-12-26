@@ -15,6 +15,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,9 +28,12 @@ from gi.repository import GLib
 from identity import box_id, qr_payload
 from inputs import GpioInputs, SimInputs
 from leds import Leds
+import netconfig
 from outputs import Outputs
+from stopwatch import Stopwatch
 from store import Store
 from tracker import Tracker
+import temperature
 import wifi
 
 HERE = Path(__file__).resolve().parent
@@ -233,6 +237,9 @@ class Server:
         self.sent_at, self.sent = 0.0, None
         self.alive_at = 0.0
         self.wifi = wifi.signal()  # dBm of the box's Wi-Fi, None when it is not on Wi-Fi
+        self.temp = temperature.cpu()  # degrees C of the Pi's chip, None when there is no reading
+        self.stopwatch = Stopwatch()   # time since the app's Start, frozen at Stop
+        self.net_job = None            # the last Wi-Fi change asked from the app: {"s": busy/ok/fail, "m": text, "t"}
 
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self.store = Store(STATE_DIR / "cnc.db")
@@ -348,6 +355,10 @@ class Server:
             return tracker.set_target(msg.get("value"))
         if cmd == "reset":
             return tracker.reset()
+        if cmd == "wifi_info":
+            return self.wifi_info()
+        if cmd == "wifi_set":
+            return self.wifi_set(msg.get("ssid"), msg.get("pass", ""))
         if cmd == "sim":
             if not self.inputs.sim:
                 return False, "Only in simulator mode"
@@ -368,11 +379,13 @@ class Server:
             self.outputs.press("start")  # the pump input coming on clears tracker.pump_quiet
         elif self.outputs.quiet_if_unset:
             self.started_at = now
+            self.stopwatch.start(now)
             self.tracker.log(f"{self.tracker.operator} pressed Start (no start relay set up)")
             return True, ""  # an empty message: the app shows nothing
         else:
             return False, "Start relay is not set up on this box"
         self.started_at = now
+        self.stopwatch.start(now)
         self.tracker.log(f"{self.tracker.operator} pressed Start")
         return True, "Machine started" if self.latched else "Start signal sent"
 
@@ -388,12 +401,55 @@ class Server:
             else:
                 self.outputs.relays["start"].off()
         elif self.outputs.quiet_if_unset:
+            self.stopwatch.stop(time.monotonic())
             self.tracker.log(f"{self.tracker.operator} pressed Stop (no stop relay set up)")
             return True, ""
         else:
             return False, "Stop relay is not set up on this box. Use the machine's stop button"
+        self.stopwatch.stop(time.monotonic())
         self.tracker.log(f"{self.tracker.operator} pressed Stop")
         return True, "Machine stopped" if self.latched else "Stop signal sent"
+
+    # ── the box's Wi-Fi, set from the app ────────────────────────────────────
+    def wifi_info(self):
+        """The network the box is on and the ones it can see, for the app's Wi-Fi dialog."""
+        iface = netconfig.adapter(self.config.get("wifi_adapter"))
+        if not iface:
+            return False, "This box has no Wi-Fi adapter"
+        current, nets = netconfig.scan(iface)
+        threading.Thread(target=netconfig.rescan, args=(iface,), daemon=True).start()  # fresh for the next look
+        data = {"ssid": current, "nets": nets[:8]}
+        while data["nets"] and len(json.dumps(data)) > 400:  # the reply is one Bluetooth notification
+            data["nets"].pop()
+        return True, "", data
+
+    def wifi_set(self, ssid, password):
+        problem = netconfig.check(ssid, password)
+        if problem:
+            return False, problem
+        if self.net_job and self.net_job["s"] == "busy":
+            return False, "The box is still connecting. Wait a moment"
+        iface = netconfig.adapter(self.config.get("wifi_adapter"))
+        if not iface:
+            return False, "This box has no Wi-Fi adapter"
+        self.net_job = {"s": "busy", "m": f"Connecting the box to {ssid}"}
+        self.tracker.log(f"{self.tracker.operator} set the box's Wi-Fi to {ssid}")  # never the password
+        threading.Thread(target=self.wifi_work, args=(ssid, password, iface), daemon=True).start()
+        return True, f"Connecting the box to {ssid}…"
+
+    def wifi_work(self, ssid, password, iface):
+        """Worker thread: NetworkManager can take most of a minute, and the main loop must keep ticking."""
+        try:
+            ok, text = netconfig.connect(ssid, password, iface)
+        except Exception as error:
+            ok, text = False, f"Could not change the Wi-Fi: {error}"
+        GLib.idle_add(self.wifi_done, ok, text)
+
+    def wifi_done(self, ok, text):
+        self.net_job = {"s": "ok" if ok else "fail", "m": text[:110], "t": time.monotonic()}
+        self.tracker.log(text)
+        self.push(force=True)
+        return False
 
     def end_link(self, why):
         """The phone is gone. The operator stays logged in; the shift goes on."""
@@ -424,10 +480,12 @@ class Server:
         self.last_tick = now
         if self.inputs.sim and self.inputs.running and self.tracker.pieces >= self.tracker.target:
             self.inputs.stop()
+            self.stopwatch.stop(now)
         if now - self.alive_at >= 1.0:
             self.alive_at = now
             self.resync(now)
             self.wifi = wifi.signal()
+            self.temp = temperature.cpu()
             sd_notify("WATCHDOG=1")
         self.update_leds(now)
         if self.owner and not self.tracker.operator:  # logged out at shift end
@@ -453,21 +511,30 @@ class Server:
         if not self.owner:
             return
         now = time.monotonic()
-        status = self.tracker.status(now) | {"wf": self.wifi}
+        status = self.tracker.status(now) | self.extras(now)
         if self.latched:
             status["lt"] = 1 if self.outputs.is_on("start") else 2 if self.outputs.is_on("stop") else 0
         if self.inputs.sim:
             status["sim"] = {"h": self.inputs.held}  # the app shows its test switches
         rq = status["rq"] or {}
         key = (status["st"], status["on"], status["cl"], status["pc"], status["tg"], status["op"],
-               rq.get("k"), rq.get("n"), status["sh"], str(status.get("sim")), status.get("lt"))
+               rq.get("k"), rq.get("n"), status["sh"], str(status.get("sim")), status.get("lt"), status["sr"],
+               (status.get("ws") or {}).get("s"))
         if force or key != self.sent or now - self.sent_at >= 1.0:
             self.sent, self.sent_at = key, now
             self.status.notify(status)
 
+    def extras(self, now):
+        """What the box adds to the tracker's status: Wi-Fi dBm, chip temperature, the Start stopwatch."""
+        data = {"wf": self.wifi, "tp": self.temp, "sw": self.stopwatch.seconds(now), "sr": self.stopwatch.running}
+        job = self.net_job
+        if job and (job["s"] == "busy" or now - job["t"] < 120):  # the result is shown for two minutes
+            data["ws"] = {"s": job["s"], "m": job["m"]}
+        return data
+
     def write_status_file(self, now):
         data = self.tracker.status(now) | {
-            "wf": self.wifi, "name": self.config["machine_name"], "qr": self.qr, "inputs": self.tracker.level,
+            **self.extras(now), "name": self.config["machine_name"], "qr": self.qr, "inputs": self.tracker.level,
             "events": list(self.tracker.events), "time": time.time(),
         }
         tmp = STATUS_FILE.with_suffix(".tmp")

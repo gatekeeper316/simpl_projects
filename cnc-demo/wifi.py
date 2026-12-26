@@ -26,7 +26,7 @@ def signal(proc: Path = Path("/proc/net"), net: Path = Path("/sys/class/net")) -
             levels[name] = level
     if not levels:
         return None
-    for name in _default_routes(proc):
+    for name in default_routes(proc):
         if name in levels:
             return levels[name]
     return max(levels.values())
@@ -39,7 +39,7 @@ def _up(net: Path, name: str) -> bool:
         return False
 
 
-def _default_routes(proc: Path) -> list[str]:
+def default_routes(proc: Path) -> list[str]:
     """Interfaces with a default route, best (lowest metric) first."""
     routes = []
     try:

@@ -21,6 +21,8 @@ fi
 # Shift ends and records need the right time.
 [ "$(timedatectl show -p NTP --value)" = yes ] || sudo timedatectl set-ntp true || echo "Warning: could not turn on NTP time sync"
 sudo install -m 755 le_only.py /usr/local/sbin/cnc-demo-le-only
+# The service may change the box's Wi-Fi (set from the app): NetworkManager asks polkit.
+fill cnc-demo-wifi.rules | sudo tee /etc/polkit-1/rules.d/49-cnc-demo-wifi.rules > /dev/null
 fill cnc-demo.service | sudo tee /etc/systemd/system/cnc-demo.service > /dev/null
 fill cnc-relay-panel.service | sudo tee /etc/systemd/system/cnc-relay-panel.service > /dev/null
 sudo systemctl daemon-reload
