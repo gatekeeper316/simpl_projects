@@ -15,9 +15,10 @@ import wifi
 from leds import BLINK, Leds
 from outputs import Outputs
 from stopwatch import Stopwatch
+from test_tracker import Rig
 
 try:
-    from ble_server import Server  # needs dbus and gi, as on the box
+    from ble_server import Server, encoded, fit  # needs dbus and gi, as on the box
 except ImportError:
     Server = None
 
@@ -287,6 +288,7 @@ class WifiCommandTest(unittest.TestCase):
     def box(self):
         box = FakeServer(relays(latch=False))
         box.config, box.net_job, box.wifi, box.temp, box.tried = {"wifi_adapter": "wlan1"}, None, -50, 44.0, []
+        box.ip = "192.168.0.188"
         box.wifi_work = lambda *args: box.tried.append(args)  # the worker thread's job, without NetworkManager
         box.push = lambda force=False: None
         return box
@@ -313,6 +315,29 @@ class WifiCommandTest(unittest.TestCase):
         now = box.net_job["t"]
         self.assertEqual(Server.extras(box, now + 60)["ws"]["s"], "fail")
         self.assertNotIn("ws", Server.extras(box, now + 121))  # the result is shown for two minutes
+
+    def test_only_the_admin_login_is_told_the_ip_address(self):
+        box = self.box()
+        self.assertEqual(Server.extras(box, 5.0)["ip"], "192.168.0.188")
+        for other in ("ravi", "Admin", ""):
+            box.tracker.operator = other
+            self.assertNotIn("ip", Server.extras(box, 5.0))
+
+    def test_the_fullest_status_fits_one_notification(self):
+        rig = Rig()
+        rig.tr.login("admin", rig.t)
+        rig.tr.ops = {op: 9999 for op in ("cut", "stamp", "hole_a", "hole_b")}
+        rig.edge("pump", False)
+        rig.run(100)
+        for name in ("é" * 16, '"' * 32, "x" * 32):
+            box = self.box()
+            box.ip = "192.168.100.188"
+            Server.wifi_done(box, False, f"Could not connect to {name} (not in range, or it needs a password). "
+                                         "The box is back on its old Wi-Fi.")
+            status = fit(rig.tr.status(rig.t) | Server.extras(box, box.net_job["t"]) | {"lt": 1})
+            self.assertLessEqual(len(encoded(status)), 500)
+            self.assertTrue(status["ws"]["m"].startswith("Could not connect to"))
+        self.assertEqual(fit({"st": "OFF"}), {"st": "OFF"})  # short ones are left alone
 
     def test_no_wifi_adapter_is_reported(self):
         with mock.patch.object(netconfig, "adapter", return_value=None):

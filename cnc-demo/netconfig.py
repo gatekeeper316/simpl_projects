@@ -10,6 +10,7 @@ The password is passed to nmcli as an argument, so local users can see it in the
 """
 from __future__ import annotations
 
+import socket
 import subprocess
 from pathlib import Path
 
@@ -53,6 +54,16 @@ def adapter(wanted: str | None = None, run=nmcli, proc: Path = Path("/proc/net")
         if name in names:
             return name
     return names[0] if names else None
+
+
+def address() -> str | None:
+    """The box's IP address on the link that carries its default route, or None when it is on no network."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # UDP: only picks the route, nothing is sent
+            return s.getsockname()[0]
+    except OSError:
+        return None
 
 
 def scan(iface: str, run=nmcli) -> tuple[str, list[str]]:

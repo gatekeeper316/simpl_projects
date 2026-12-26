@@ -86,7 +86,19 @@ def clock_set() -> bool:
 
 
 def to_bytes(obj) -> dbus.Array:
-    return dbus.Array(json.dumps(obj, separators=(",", ":")).encode(), signature="y")
+    return dbus.Array(encoded(obj), signature="y")
+
+
+def encoded(obj) -> bytes:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def fit(status: dict, limit: int = 500) -> dict:
+    """Shortens the Wi-Fi message when the status would not fit one Bluetooth notification (512 bytes)."""
+    over, job = len(encoded(status)) - limit, status.get("ws")
+    if over <= 0 or not job:
+        return status
+    return status | {"ws": job | {"m": job["m"][:max(0, len(job["m"]) - over - 3)] + "…"}}
 
 
 class Failed(dbus.exceptions.DBusException):
@@ -226,6 +238,9 @@ class Agent(dbus.service.Object):
         pass
 
 
+ADMIN = "admin"  # the only login that is told the box's IP address
+
+
 class Server:
     def __init__(self, bus, config):
         self.bus, self.config = bus, config
@@ -239,6 +254,7 @@ class Server:
         self.wifi = wifi.signal()  # dBm of the box's Wi-Fi, None when it is not on Wi-Fi
         self.temp = temperature.cpu()  # degrees C of the Pi's chip, None when there is no reading
         self.stopwatch = Stopwatch()   # time since the app's Start, frozen at Stop
+        self.ip = netconfig.address()  # sent to the admin login only
         self.net_job = None            # the last Wi-Fi change asked from the app: {"s": busy/ok/fail, "m": text, "t"}
 
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -486,6 +502,7 @@ class Server:
             self.resync(now)
             self.wifi = wifi.signal()
             self.temp = temperature.cpu()
+            self.ip = netconfig.address()
             sd_notify("WATCHDOG=1")
         self.update_leds(now)
         if self.owner and not self.tracker.operator:  # logged out at shift end
@@ -522,11 +539,13 @@ class Server:
                (status.get("ws") or {}).get("s"))
         if force or key != self.sent or now - self.sent_at >= 1.0:
             self.sent, self.sent_at = key, now
-            self.status.notify(status)
+            self.status.notify(fit(status))
 
     def extras(self, now):
         """What the box adds to the tracker's status: Wi-Fi dBm, chip temperature, the Start stopwatch."""
         data = {"wf": self.wifi, "tp": self.temp, "sw": self.stopwatch.seconds(now), "sr": self.stopwatch.running}
+        if self.tracker.operator == ADMIN:
+            data["ip"] = self.ip
         job = self.net_job
         if job and (job["s"] == "busy" or now - job["t"] < 120):  # the result is shown for two minutes
             data["ws"] = {"s": job["s"], "m": job["m"]}
